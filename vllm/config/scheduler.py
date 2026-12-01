@@ -382,6 +382,7 @@ class SchedulerConfig:
             "watermark",
             "prefill_schedule_interval",
             "dp_prefill_hold_k",
+            "dp_prefill_hold_min_ranks",
             "async_scheduling",
             "stream_interval",
         }
