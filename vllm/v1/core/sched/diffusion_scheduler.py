@@ -103,7 +103,9 @@ class DiffusionScheduler(Scheduler):
 
 
 class DiffusionAsyncScheduler(DiffusionScheduler, AsyncScheduler):
-    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+    def schedule(
+        self, throttle_prefills: bool = False, hold_new_prefills: bool = False
+    ) -> SchedulerOutput:
         for request in self.running:
             width = diffusion_canvas_width(request, self.num_spec_tokens)
             # The placeholders are as wide as the served canvas.
@@ -117,4 +119,4 @@ class DiffusionAsyncScheduler(DiffusionScheduler, AsyncScheduler):
                 request.next_decode_eligible_step = max(
                     request.next_decode_eligible_step, self.current_step + 2
                 )
-        return super().schedule(throttle_prefills)
+        return super().schedule(throttle_prefills, hold_new_prefills)

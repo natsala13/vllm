@@ -277,6 +277,8 @@ class EngineCore:
         scheduler_config = vllm_config.scheduler_config
         self.async_scheduling = scheduler_config.async_scheduling
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
+        # Set by the DP engine core (dp_prefill_hold_k).
+        self.hold_new_prefills = False
         # Steps that scheduled tokens; empty schedule() calls don't count.
         self.num_executed_steps = 0
 
@@ -717,7 +719,9 @@ class EngineCore:
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
             return {}, False
-        scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        scheduler_output = self.scheduler.schedule(
+            self._should_throttle_prefills(), self.hold_new_prefills
+        )
         if scheduler_output.total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
@@ -796,7 +800,9 @@ class EngineCore:
         model_executed = False
         # Workers need a deferred step's sample_tokens() before the next step.
         if self.deferred_step is None and self.scheduler.should_schedule():
-            scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+            scheduler_output = self.scheduler.schedule(
+                self._should_throttle_prefills(), self.hold_new_prefills
+            )
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
@@ -2666,6 +2672,12 @@ class DPEngineCoreProc(EngineCoreProc):
         )
 
         self.dp_sync_interval = vllm_config.parallel_config.dp_sync_interval
+        # Cross-DP prefill hold: steps this rank's waiting prefill was held.
+        self.prefill_hold_min_ranks = (
+            vllm_config.scheduler_config.dp_prefill_hold_min_ranks
+        )
+        self.prefill_hold_k = vllm_config.scheduler_config.dp_prefill_hold_k
+        self.prefill_hold_steps = 0
 
         # Counts forward-passes of the model so that we can synchronize
         # finished with DP peers every N steps.
@@ -2933,15 +2945,32 @@ class DPEngineCoreProc(EngineCoreProc):
     def _has_global_unfinished_reqs(self, local_unfinished: bool) -> bool:
         # Sync step 1 too: an idle pause needs one dummy batch, not a full interval.
         self.step_counter += 1
-        if self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0:
+        # The prefill hold needs every rank's flags on every step: one
+        # all-reduce per step instead of one per dp_sync_interval steps.
+        if (
+            not self.prefill_hold_k
+            and self.step_counter != 1
+            and self.step_counter % self.dp_sync_interval != 0
+        ):
             return True
+
+        prefill_flags = None
+        if self.prefill_hold_k:
+            # bit 0: a new prefill is waiting; bit 1: a prefill chunk is running.
+            prefill_flags = [0] * self.dp_size
+            prefill_flags[self.dp_rank] = int(
+                self.scheduler.get_request_counts()[1] > 0
+            ) | (int(self.scheduler.has_running_prefill_chunk()) << 1)
 
         parallel_config = self.vllm_config.parallel_config
         has_unfinished, pause_consensus = parallel_config.sync_dp_state(
             self.dp_group,
             has_unfinished=local_unfinished,
             pending_pause=self.pending_pause,
+            prefill_flags=prefill_flags,
         )
+        if prefill_flags is not None:
+            self._update_prefill_hold(prefill_flags)
 
         if pause_consensus:
             self.ignore_start_dp_wave = True
@@ -2952,6 +2981,36 @@ class DPEngineCoreProc(EngineCoreProc):
             return True
 
         return has_unfinished
+
+    def _update_prefill_hold(self, prefill_flags: list[int]) -> None:
+        """Decide whether to hold this rank's new prefills on the next step.
+
+        Steps in lockstep across DP ranks, so ranks prefilling on different
+        steps each slow all ranks. Hold a new prefill unless another rank is
+        running a prefill chunk (join it), or at least `min_ranks` ranks have
+        one waiting (all start next step), or it has been held K steps.
+        """
+        waiting = prefill_flags[self.dp_rank] & 1
+        others = 0
+        num_waiting = 0
+        for rank, flags in enumerate(prefill_flags):
+            num_waiting += flags & 1
+            if rank != self.dp_rank:
+                others |= flags
+        if not waiting:
+            self.prefill_hold_steps = 0
+            self.hold_new_prefills = not others & 2
+            return
+        if self.hold_new_prefills:
+            self.prefill_hold_steps += 1
+        release = (
+            others & 2
+            or num_waiting >= self.prefill_hold_min_ranks
+            or self.prefill_hold_steps >= self.prefill_hold_k
+        )
+        if release:
+            self.prefill_hold_steps = 0
+        self.hold_new_prefills = not release
 
     def reinitialize_distributed(
         self, reconfig_request: ReconfigureDistributedRequest

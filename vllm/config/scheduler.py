@@ -249,6 +249,23 @@ class SchedulerConfig:
     already-admitted prompt, so a long prompt can take up to N times as many
     steps to finish prefilling."""
 
+    dp_prefill_hold_k: int = Field(default=0, ge=0)
+    """Data parallel only: hold a DP rank's new prefills for up to K engine
+    steps until another DP rank also prefills, so that ranks stepping in
+    lockstep share prefill steps instead of each slowing all ranks with its
+    own. Prefill chunks already running and decodes are never held. 0 (the
+    default) disables the hold.
+
+    When enabled, the DP state all-reduce (normally every `dp_sync_interval`
+    steps) runs on every step and carries one more int32 per DP rank."""
+
+    dp_prefill_hold_min_ranks: int = Field(default=2, ge=2)
+    """With `dp_prefill_hold_k` > 0: start a held prefill once at least this
+    many DP ranks (this one included) have a new prefill waiting, or at once
+    if another rank is running a prefill chunk. 2 (the default) pairs with
+    any other rank; the DP size aligns all ranks, which suits multi-turn
+    workloads whose turns arrive together. K still bounds the hold."""
+
     cache_aware_admission_window: int = Field(default=0, ge=0)
     """Look-ahead window for cache-aware admission. Within the first N waiting
     requests, those whose prefix is already in the KV cache are admitted ahead
@@ -364,6 +381,7 @@ class SchedulerConfig:
             "scheduler_reserve_full_isl",
             "watermark",
             "prefill_schedule_interval",
+            "dp_prefill_hold_k",
             "async_scheduling",
             "stream_interval",
         }

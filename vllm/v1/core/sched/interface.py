@@ -51,7 +51,9 @@ class SchedulerInterface(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def schedule(self, throttle_prefills: bool = False) -> "SchedulerOutput":
+    def schedule(
+        self, throttle_prefills: bool = False, hold_new_prefills: bool = False
+    ) -> "SchedulerOutput":
         """Schedule the requests to process in this scheduling step.
 
         The scheduling decision is made at the iteration level. Each scheduling
@@ -75,6 +77,9 @@ class SchedulerInterface(ABC):
                 `prefill_schedule_interval` multiples), new prefill compute is
                 deferred to a later step; automatically overridden when the
                 engine is saturated.
+            hold_new_prefills: When True (set by the DP engine core, see
+                `dp_prefill_hold_k`), no new prefill is started this step.
+                Running prefill chunks and decodes are scheduled as usual.
 
         Returns:
             A SchedulerOutput object containing information about the scheduled
@@ -253,6 +258,10 @@ class SchedulerInterface(ABC):
     def get_request_counts(self) -> tuple[int, int]:
         """Returns (num_running_reqs, num_waiting_reqs)."""
         raise NotImplementedError
+
+    def has_running_prefill_chunk(self) -> bool:
+        """Whether a running request still has prompt chunks to prefill."""
+        return False
 
     def get_kv_cache_usage(self) -> float:
         """Returns the fraction of the KV cache currently in use (0.0-1.0)."""
