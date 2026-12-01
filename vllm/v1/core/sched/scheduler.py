@@ -732,7 +732,9 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
-    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+    def schedule(
+        self, throttle_prefills: bool = False, hold_new_prefills: bool = False
+    ) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -1359,11 +1361,11 @@ class Scheduler(SchedulerInterface):
                     assert num_external_computed_tokens > 0
                     num_new_tokens = 0
                 elif (
-                    defer_prefills
-                    and effective_computed_tokens < request.num_tokens - 1
-                ):
+                    defer_prefills or hold_new_prefills
+                ) and effective_computed_tokens < request.num_tokens - 1:
                     # DP prefill balancing: defer this step's local prefill
-                    # compute to a cadence-aligned step.
+                    # compute to a cadence-aligned step, or hold it until
+                    # another DP rank prefills (dp_prefill_hold_k).
                     break
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
@@ -1698,7 +1700,7 @@ class Scheduler(SchedulerInterface):
 
             # DP prefill balancing: on a step that admitted prefills (release),
             # record whether it was capacity-bound.
-            if not defer_prefills:
+            if not defer_prefills and not hold_new_prefills:
                 _, num_waiting = self.get_request_counts()
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
 
@@ -3192,6 +3194,9 @@ class Scheduler(SchedulerInterface):
             + len(self.kv_holding_waiting)
             + len(self.async_kv_waiting)
         )
+
+    def has_running_prefill_chunk(self) -> bool:
+        return any(r.is_prefill_chunk for r in self.running)
 
     def get_kv_cache_usage(self) -> float:
         """Returns the fraction of the KV cache currently in use (0.0-1.0)."""

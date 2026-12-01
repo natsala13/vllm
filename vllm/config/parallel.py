@@ -1092,7 +1092,11 @@ class ParallelConfig:
         return aggregated_has_unfinished
 
     def sync_dp_state(
-        self, dp_group: ProcessGroup, has_unfinished: bool, pending_pause: bool
+        self,
+        dp_group: ProcessGroup,
+        has_unfinished: bool,
+        pending_pause: bool,
+        prefill_flags: list[int] | None = None,
     ) -> tuple[bool, bool]:
         """Combined all-reduce for DP state synchronization.
 
@@ -1105,14 +1109,22 @@ class ParallelConfig:
         has_unfinished_global is true if any rank has unfinished work,
         or if some ranks are waiting for a pause consensus.
 
+        If `prefill_flags` (one int per DP rank, this rank's own entry set,
+        the rest 0) is given, it is appended to the same tensor and the
+        summed per-rank flags are written back into it.
+
         Returns:
             (has_unfinished_global, pause_consensus)
 
         """
         tensor = torch.tensor(
-            [int(has_unfinished), int(pending_pause)], dtype=torch.int32, device="cpu"
+            [int(has_unfinished), int(pending_pause), *(prefill_flags or ())],
+            dtype=torch.int32,
+            device="cpu",
         )
         cpu_all_reduce_(tensor, dp_group, timeout=self.cpu_distributed_timeout)
+        if prefill_flags is not None:
+            prefill_flags[:] = tensor[2:].tolist()
         dp_size = dp_group.size()
         pause_count = tensor[1].item()
         has_unfinished_global = tensor[0].item() > 0 or pause_count % dp_size != 0

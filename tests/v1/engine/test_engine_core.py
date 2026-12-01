@@ -748,12 +748,13 @@ def _cadenced_dp_engine_core(
     core.dp_group = object()
     core.vllm_config = MagicMock(parallel_config=ParallelConfig())
     core.dp_sync_interval = dp_sync_interval
+    core.prefill_hold_k = 0
     core.step_counter = 0
     core.pending_pause = False
     core.ignore_start_dp_wave = False
     synced: list[int] = []
 
-    def scripted_sync(dp_group, has_unfinished, pending_pause):
+    def scripted_sync(dp_group, has_unfinished, pending_pause, prefill_flags=None):
         synced.append(core.step_counter)
         return results.pop(0)
 
