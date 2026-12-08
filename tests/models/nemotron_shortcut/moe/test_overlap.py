@@ -20,6 +20,7 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
 from vllm.models.nemotron_shortcut.nvidia.moe import (
     NemotronShortcutMoE,
     NemotronShortcutMoERunner,
+    runner,
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
@@ -35,12 +36,14 @@ class _FakeEPGroup:
 
     def __init__(self) -> None:
         self.streams: list[int] = []
+        self.dispatched = torch.zeros(1, device="cuda")
 
     def dispatch(self, x, topk_weights, topk_ids, is_sequence_parallel, extra_tensors):
         assert extra_tensors is None
         self.streams.append(torch.cuda.current_stream().cuda_stream)
         # Slow enough that an unjoined consumer would observe stale data.
         torch.cuda._sleep(2_000_000)
+        self.dispatched.fill_(1)
         return (
             torch.cat((x, x * 2)),
             torch.cat((topk_weights, topk_weights * 2)),
@@ -160,6 +163,41 @@ def test_full_graph_replays_the_overlap(group, dtype):
     torch.testing.assert_close(
         output, _synchronous(moe, routed, shared), atol=0, rtol=0
     )
+
+
+@pytest.mark.parametrize("full_graph", [False, True])
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_mixer_starts_after_the_dispatch_with_tp(
+    group, monkeypatch, tp_size, full_graph
+):
+    """With TP the mixer runs collectives, which must not run beside the
+    dispatch's on the side stream: ranks could start the two in different
+    orders and wait on each other. Without TP the dispatch overlaps the whole
+    mixer."""
+    monkeypatch.setattr(runner, "get_tensor_model_parallel_world_size", lambda: tp_size)
+    moe = _moe(torch.bfloat16)
+    routed, shared = _inputs(moe)
+
+    def forward():
+        dispatch = moe.begin_staged(routed)
+        projection = shared * 0.5
+        dispatch = moe.receive_staged(dispatch, (projection,))
+        mixer_saw_dispatch = group.dispatched.clone()
+        moe.finish_staged(moe.run_staged_experts(dispatch, projection), shared)
+        return mixer_saw_dispatch
+
+    _warm_up(moe, routed, shared)
+    if full_graph:
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            mixer_saw_dispatch = forward()
+        group.dispatched.zero_()
+        graph.replay()
+    else:
+        group.dispatched.zero_()
+        mixer_saw_dispatch = forward()
+
+    assert mixer_saw_dispatch.item() == (tp_size > 1)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

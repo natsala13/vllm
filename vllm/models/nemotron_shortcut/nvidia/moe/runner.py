@@ -9,9 +9,10 @@ so torch.compile keeps routing before the mixer and the experts after it.
 
 With data parallelism on the all-gather/reduce-scatter transport, the stages
 also take that transport off the compute stream. A side stream runs the
-routing and the all-gather while the mixer runs, and the reduce-scatter while
-the caller's shared experts run; the experts stage and the finish wait for
-it. The collectives, kernels and results are those of the synchronous path.
+routing and the all-gather while the mixer runs (with TP, its projections only:
+see `receive_staged`), and the reduce-scatter while the caller's shared experts
+run; the experts stage and the finish wait for it. The collectives, kernels and
+results are those of the synchronous path.
 """
 
 from collections.abc import Callable, Sequence
@@ -21,6 +22,7 @@ from typing import TYPE_CHECKING, NamedTuple, TypeVar
 
 import torch
 
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import in_piecewise_cudagraph
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
@@ -201,11 +203,14 @@ class NemotronShortcutMoERunner(MoERunner):
     def receive_staged(
         self, dispatch: StagedDispatch, projections: Sequence[torch.Tensor]
     ) -> StagedDispatch:
-        """Wait for the dispatch if a piecewise CUDA graph piece is captured.
+        """Wait for the dispatch before the mixer's attention or GDP op.
 
-        Callers place this after `projections` and before the op that ends the
-        piece (an attention or GDP op), so the dispatch still overlaps the
-        projections. Otherwise the experts stage waits, after the whole mixer.
+        Callers place this after `projections` and before that op, so the
+        dispatch still overlaps the projections. With TP the mixer runs
+        collectives from that op on, and collectives on two streams can start
+        in different orders on different ranks and wait on each other. Without
+        TP the experts stage waits instead, after the whole mixer, unless a
+        piecewise CUDA graph piece is captured: the op ends it.
         """
         dependency = torch.ops.vllm.nemotron_shortcut_moe_receive(
             dispatch.dependency, list(projections), self._op_layer_name()
@@ -299,7 +304,9 @@ class NemotronShortcutMoERunner(MoERunner):
         routed = self._routed[self._slot]
         if routed is None:
             raise RuntimeError(f"{self.layer_name}: begin_staged was not called")
-        if routed.dispatch_pending and _capturing_graph_piece():
+        if routed.dispatch_pending and (
+            get_tensor_model_parallel_world_size() > 1 or _capturing_graph_piece()
+        ):
             current_stream().wait_event(self._dispatch_done)
             routed.dispatch_pending = False
 

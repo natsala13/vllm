@@ -461,8 +461,8 @@ class ShortcutMoELayer(nn.Module):
         dispatch = self.moe.begin_staged(routed_input)
         mixer_input = self.mixer_residual_connection.read(streams, self.input_layernorm)
         projections = self.mixer_projections(mixer_input)
-        # The attention or GDP op ends a piecewise CUDA graph piece, which must
-        # not end with the dispatch still in flight.
+        # Before the attention or GDP op: it ends a piecewise CUDA graph piece,
+        # and with TP the mixer's collectives start there (see receive_staged).
         dispatch = self.moe.receive_staged(dispatch, projections)
         streams = self.mixer_residual_connection.write(streams, self.mix(*projections))
 
